@@ -27,17 +27,29 @@ internal data class StoredSession(
     val observedRevision: Long = state.cursor,
 )
 
+internal fun StoredSession.needsControlReport(userEnabled: Boolean) =
+    paired && !logoutPending && (userEnabled || control?.paused == false || controlPending != null)
+
+internal class SyncStorageFailure(cause: Exception) : Exception("Encrypted sync state unavailable", cause)
+
+internal fun StoredSession.samePair(other: StoredSession) =
+    state.deviceId == other.state.deviceId && state.epoch == other.state.epoch
+
+internal fun StoredSession.sameLease(other: StoredSession) =
+    origin().matches(other) && control?.direction == other.control?.direction && control?.paused == other.control?.paused
+
 /** The outbox and device token are encrypted by a non-exportable Android Keystore key. */
 internal class SyncStore(context: Context) {
     private val file = AtomicFile(File(context.noBackupFilesDir, "rustclipsync-v1"))
 
-    fun load(): StoredSession? = synchronized(lock) { readLocked() }
+    fun load(): StoredSession? = synchronized(lock) { stateAccess(::readLocked) }
 
-    fun save(session: StoredSession) = synchronized(lock) { writeLocked(session) }
+    fun save(session: StoredSession) = synchronized(lock) { stateAccess { writeLocked(session) } }
 
     fun update(transform: (StoredSession) -> StoredSession): StoredSession = synchronized(lock) {
-        val next = transform(requireNotNull(readLocked()))
-        writeLocked(next)
+        val current = stateAccess { requireNotNull(readLocked()) }
+        val next = transform(current)
+        if (next != current) stateAccess { writeLocked(next) }
         next
     }
 
@@ -45,6 +57,12 @@ internal class SyncStore(context: Context) {
         file.delete()
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         store.deleteEntry(KEY_ALIAS)
+    }
+
+    private fun <T> stateAccess(operation: () -> T): T = try {
+        operation()
+    } catch (failure: Exception) {
+        throw SyncStorageFailure(failure)
     }
 
     private fun key(create: Boolean): SecretKey {
@@ -149,8 +167,9 @@ internal class SyncStore(context: Context) {
         val applying = j.optJSONObject("applying")?.let { RemoteMessage(
             it.getString("id"), it.getLong("revision"), it.getString("source"), it.optBoolean("sensitive", false)) }
         val ack = j.optJSONObject("ack")?.let { Ack(it.getString("id"), it.getLong("revision"), it.getString("result")) }
+        val cursor = j.getLong("cursor")
         return StoredSession(j.getString("url"), j.getString("token"), j.getBoolean("paired"), j.getBoolean("enabled"),
-            SyncState(j.getString("epoch"), j.getString("deviceId"), j.getLong("cursor"),
+            SyncState(j.getString("epoch"), j.getString("deviceId"), cursor,
                 pending, j.optJSONObject("queued")?.let(::decodeCopy),
                 j.optBoolean("discardPending", false), applying, ack,
                 j.optBoolean("recoveringConflict", false)),
@@ -161,7 +180,7 @@ internal class SyncStore(context: Context) {
                 it.getLong("version"), SyncDirection.valueOf(it.getString("direction")), it.getBoolean("paused"),
                 it.getBoolean("connect"), it.getBoolean("revoke")) },
             logoutPending = j.optBoolean("logoutPending", false),
-            observedRevision = j.optLong("observedRevision", j.getLong("cursor")))
+            observedRevision = maxOf(cursor, j.optLong("observedRevision", cursor)))
     }
 
     companion object {

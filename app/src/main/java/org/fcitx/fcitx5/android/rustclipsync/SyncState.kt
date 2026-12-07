@@ -111,10 +111,10 @@ internal data class SyncState(
     fun finishConflictRecovery(remote: ServerState): SyncState {
         check(recoveringConflict && pending == null && applying == null)
         if (remote.epoch != epoch || remote.revision < cursor) throw RecoveryPairingRequired()
-        val skipped = remote.message?.let {
+        val skipped = remote.message?.takeIf { it.revision > cursor }?.let {
             Ack(it.id, it.revision, if (it.sourceDeviceId == deviceId) "self" else "skipped")
         }
-        return copy(cursor = remote.revision, queued = null, discardPending = false,
+        return copy(cursor = skipped?.revision ?: cursor, queued = null, discardPending = false,
             ack = skipped ?: ack, recoveringConflict = false)
     }
 }

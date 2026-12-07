@@ -381,5 +381,5 @@
 <string name="rcs_direction_both">双向同步</string>
 <string name="rcs_protocol_unsupported">服务端不支持同步协议 3，请使用匹配版本的客户端和服务端。</string>
 <string name="rcs_logout_unconfirmed">服务端尚未确认退出登录。已暂停同步并保留加密凭据，请联网后重试断开配对。</string>
-<string name="rcs_session_revoked">本次同步会话已撤销。请关闭再重新启用同步以建立新会话。</string>
+<string name="rcs_session_revoked">同步会话已撤销。请断开连接并重新配对后恢复同步。</string>
 </resources>

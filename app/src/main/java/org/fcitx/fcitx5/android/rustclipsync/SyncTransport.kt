@@ -2,15 +2,75 @@
 package org.fcitx.fcitx5.android.rustclipsync
 
 import android.util.Base64
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
 import java.util.UUID
 
-internal class HttpFailure(val status: Int, val code: String? = null) : IOException("HTTP $status")
+internal data class RequestOrigin(
+    val deviceId: String,
+    val epoch: String,
+    val control: DirectionControl?,
+    val operation: DirectionOperation? = null,
+) {
+    fun matches(current: StoredSession, checkVersion: Boolean = false): Boolean {
+        if (current.state.deviceId != deviceId || current.state.epoch != epoch || !current.paired || current.logoutPending)
+            return false
+        if (operation != null) return operation == current.controlPending
+        if (control?.sessionId != current.control?.sessionId) return false
+        if (current.controlPending?.connect == true && current.controlPending.sessionId != control?.sessionId) return false
+        return !checkVersion || control?.version == current.control?.version
+    }
+}
+
+internal fun StoredSession.origin(operation: DirectionOperation? = null) =
+    RequestOrigin(state.deviceId, state.epoch, control, operation)
+
+internal open class TransportFailure(message: String, val origin: RequestOrigin?, cause: Throwable? = null) :
+    IOException(message, cause)
+
+internal class HttpFailure(
+    val status: Int,
+    val code: String? = null,
+    origin: RequestOrigin? = null,
+    val fromProtocol: Boolean = false,
+) :
+    TransportFailure("HTTP $status", origin) {
+    val isProtocolMismatch get() = status == 426 && code == "PROTOCOL_UNSUPPORTED"
+}
+
+internal class MalformedResponse(origin: RequestOrigin?, cause: Throwable? = null) :
+    TransportFailure("Invalid RustClipSync response", origin, cause)
+
+internal inline fun <T> readResponse(origin: RequestOrigin?, parse: () -> T): T = try {
+    parse()
+} catch (e: JSONException) {
+    throw MalformedResponse(origin, e)
+} catch (e: IllegalArgumentException) {
+    throw MalformedResponse(origin, e)
+} catch (e: CharacterCodingException) {
+    throw MalformedResponse(origin, e)
+}
+
+internal fun ByteArray?.responseJson(): JSONObject =
+    JSONObject(Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(requireNotNull(this))).toString())
+
+internal fun JSONObject.wireLong(name: String): Long {
+    val value = get(name)
+    require(value is Long || value is Int)
+    return (value as Number).toLong()
+}
+
+internal fun JSONObject.wireBoolean(name: String): Boolean = get(name).let {
+    require(it is Boolean)
+    it
+}
 
 internal data class ServerState(
     val epoch: String,
@@ -39,86 +99,119 @@ internal class SyncTransport(serverUrl: String) {
         require(user.isNotEmpty() && !user.contains(':') && !user.contains('\n') && !user.contains('\r'))
         val auth = "Basic " + Base64.encodeToString("$user:$password".toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
         val body = JSONObject().put("deviceId", deviceId).put("deviceToken", token).toString().toByteArray(Charsets.UTF_8)
-        val response = json(request("POST", "api/devices", auth, body, "application/json"))
-        val epoch = response.getString("epoch")
-        requireUuid(epoch)
-        val ack = response.getLong("ackRevision")
-        val current = response.getLong("currentRevision")
-        require(ack in 0..current)
-        return epoch to ack
+        val response = request("POST", "api/devices", auth, body, "application/json")
+        return readResponse(null) {
+            val json = response.responseJson()
+            val epoch = json.getString("epoch").also(::requireUuid)
+            val ack = json.wireLong("ackRevision")
+            val current = json.wireLong("currentRevision")
+            require(ack in 0..current)
+            epoch to ack
+        }
     }
 
-    fun state(session: StoredSession): ServerState = parseState(json(request("GET", "api/state", bearer(session), headers = sessionHeaders(session))))
+    fun state(session: StoredSession): ServerState {
+        val origin = session.origin()
+        val bytes = request("GET", "api/state", bearer(session), headers = sessionHeaders(session), origin = origin)
+        return readResponse(origin) { parseState(bytes.responseJson()) }
+    }
 
     fun waitForChanges(session: StoredSession): ServerState? {
         val s = session.state
+        val origin = session.origin()
         requireUuid(s.epoch)
-        val bytes = request("GET", "api/changes?epoch=${s.epoch}&after=${session.observedRevision}", bearer(session), headers = sessionHeaders(session), timeoutMs = 30_000)
-        return bytes?.let { parseState(JSONObject(it.toString(Charsets.UTF_8))) }
+        val bytes = request("GET", "api/changes?epoch=${s.epoch}&after=${session.observedRevision}", bearer(session),
+            headers = sessionHeaders(session), timeoutMs = 30_000, origin = origin)
+        return bytes?.let { readResponse(origin) { parseState(it.responseJson()) } }
     }
 
     fun content(session: StoredSession, message: RemoteMessage): String {
+        val origin = session.origin()
         requireUuid(message.id)
-        val bytes = requireNotNull(request("GET", "api/messages/${message.id}/content", bearer(session), headers = sessionHeaders(session), limit = SyncStore.MAX_TEXT_BYTES))
-        val decoder = Charsets.UTF_8.newDecoder()
-        return decoder.decode(java.nio.ByteBuffer.wrap(bytes)).toString()
+        val bytes = request("GET", "api/messages/${message.id}/content", bearer(session),
+            headers = sessionHeaders(session), limit = SyncStore.MAX_TEXT_BYTES, origin = origin)
+        return readResponse(origin) {
+            Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(requireNotNull(bytes))).toString()
+        }
     }
 
     fun send(session: StoredSession, outbox: Outbox): Long {
+        val origin = session.origin()
         requireUuid(outbox.copy.id)
         val bytes = outbox.copy.text.toByteArray(Charsets.UTF_8)
         require(bytes.size <= SyncStore.MAX_TEXT_BYTES)
-        val reply = json(request("PUT", "api/messages/${outbox.copy.id}", bearer(session), bytes,
+        val response = request("PUT", "api/messages/${outbox.copy.id}", bearer(session), bytes,
             "text/plain; charset=utf-8", headers = mapOf("X-RCS-Epoch" to session.state.epoch,
                 "X-RCS-Base-Revision" to outbox.baseRevision.toString(),
-                "X-RCS-Sensitive" to if (outbox.copy.sensitive) "1" else "0") + sessionHeaders(session)))
-        require(reply.getString("epoch") == session.state.epoch && reply.getString("messageId") == outbox.copy.id)
-        return reply.getLong("revision").also { require(it > outbox.baseRevision) }
+                "X-RCS-Sensitive" to if (outbox.copy.sensitive) "1" else "0") + sessionHeaders(session), origin = origin)
+        return readResponse(origin) {
+            val reply = response.responseJson()
+            require(reply.getString("epoch") == session.state.epoch && reply.getString("messageId") == outbox.copy.id)
+            reply.wireLong("revision").also { require(it > outbox.baseRevision) }
+        }
     }
 
     /** Returns null when cancelled, or the revision if the request had already committed. */
     fun cancel(session: StoredSession, outbox: Outbox): Long? {
+        val origin = session.origin()
         requireUuid(outbox.copy.id)
-        val reply = json(request("DELETE", "api/messages/${outbox.copy.id}", bearer(session),
-            headers = mapOf("X-RCS-Epoch" to session.state.epoch)))
-        return when (reply.getString("state")) {
-            "cancelled" -> null
-            "committed" -> reply.getLong("revision").also { require(it > outbox.baseRevision) }
-            else -> throw IOException("invalid cancellation response")
+        val bytes = request("DELETE", "api/messages/${outbox.copy.id}", bearer(session),
+            headers = mapOf("X-RCS-Epoch" to session.state.epoch), origin = origin)
+        return readResponse(origin) {
+            val reply = bytes.responseJson()
+            when (reply.getString("state")) {
+                "cancelled" -> null
+                "committed" -> reply.wireLong("revision").also { require(it > outbox.baseRevision) }
+                else -> throw MalformedResponse(origin)
+            }
         }
     }
 
     fun acknowledge(session: StoredSession, ack: Ack) {
+        val origin = session.origin()
         val body = JSONObject().put("epoch", session.state.epoch).put("revision", ack.revision)
             .put("messageId", ack.id).put("result", ack.result).toString().toByteArray(Charsets.UTF_8)
-        val reply = json(request("POST", "api/ack", bearer(session), body, "application/json", headers = sessionHeaders(session)))
-        require(reply.getLong("ackRevision") >= ack.revision)
+        val bytes = request("POST", "api/ack", bearer(session), body, "application/json",
+            headers = sessionHeaders(session), origin = origin)
+        readResponse(origin) { require(bytes.responseJson().wireLong("ackRevision") >= ack.revision) }
     }
 
     internal fun bearer(session: StoredSession) = "Bearer ${session.state.deviceId}:${session.token}"
 
     internal fun parseState(j: JSONObject): ServerState {
         val epoch = j.getString("epoch").also(::requireUuid)
-        val revision = j.getLong("revision")
-        val ack = j.getLong("ackRevision")
+        val revision = j.wireLong("revision")
+        val ack = j.wireLong("ackRevision")
         require(revision >= 0 && ack in 0..revision)
+        require(j.has("messageId") && j.has("sourceDeviceId") && j.has("deliveryRevision") &&
+            j.has("sensitive") && j.has("size"))
         val message = if (j.isNull("messageId")) null else {
             val id = j.getString("messageId").also(::requireUuid)
             val source = j.getString("sourceDeviceId").also(::requireUuid)
             require(!j.isNull("sensitive"))
-            RemoteMessage(id, j.getLong("deliveryRevision").also { require(it in 1..revision) }, source, j.getBoolean("sensitive"))
+            RemoteMessage(id, j.wireLong("deliveryRevision").also { require(it in 1..revision) }, source, j.wireBoolean("sensitive"))
         }
         if (message == null) require(j.isNull("sensitive") && j.isNull("deliveryRevision") && j.isNull("sourceDeviceId") && j.isNull("size"))
-        val size = if (j.isNull("size")) null else j.getLong("size")
+        val size = if (j.isNull("size")) null else j.wireLong("size")
         if (message != null) require(size != null && size in 0..SyncStore.MAX_TEXT_BYTES.toLong())
         return ServerState(epoch, revision, ack, message, size)
     }
 
-    private fun json(bytes: ByteArray?) = JSONObject(requireNotNull(bytes).toString(Charsets.UTF_8))
-
     internal fun request(method: String, path: String, auth: String, body: ByteArray? = null,
                         contentType: String? = null, headers: Map<String, String> = emptyMap(),
-                        timeoutMs: Int = 10_000, limit: Int = 16 * 1024): ByteArray? {
+                        timeoutMs: Int = 10_000, limit: Int = 16 * 1024, origin: RequestOrigin? = null): ByteArray? {
+        try {
+            return execute(method, path, auth, body, contentType, headers, timeoutMs, limit, origin)
+        } catch (failure: TransportFailure) {
+            throw failure
+        } catch (failure: IOException) {
+            throw TransportFailure("RustClipSync request failed", origin, failure)
+        }
+    }
+
+    private fun execute(method: String, path: String, auth: String, body: ByteArray?,
+                        contentType: String?, headers: Map<String, String>,
+                        timeoutMs: Int, limit: Int, origin: RequestOrigin?): ByteArray? {
         val target: URL = base.resolve(path).toURL()
         check(target.protocol.equals("https", true) && target.host.equals(base.host, true) && target.port == base.port)
         val connection = target.openConnection() as HttpURLConnection
@@ -139,28 +232,20 @@ internal class SyncTransport(serverUrl: String) {
                 connection.outputStream.use { it.write(body) }
             }
             val status = connection.responseCode
+            val protocol = connection.getHeaderField("X-RCS-Protocol")
+            if (protocol != PROTOCOL_VERSION && protocol?.toIntOrNull()?.let { it > 0 } == true)
+                throw HttpFailure(426, "PROTOCOL_UNSUPPORTED", origin)
             if (status !in 200..299) {
-                val code = runCatching { connection.errorStream?.use { it.readBytesBounded(4096) }
-                    ?.let { JSONObject(it.toString(Charsets.UTF_8)).optString("code", "").takeIf(String::isNotEmpty) } }.getOrNull()
-                throw HttpFailure(status, code)
+                val code = runCatching { connection.errorStream?.use { it.readBytesBounded(4096) }.responseJson()
+                    .optString("code", "").takeIf(String::isNotEmpty) }.getOrNull()
+                val confirmed = code.takeIf { protocol == PROTOCOL_VERSION ||
+                    (status == 426 && it == "PROTOCOL_UNSUPPORTED") }
+                throw HttpFailure(status, confirmed, origin, fromProtocol = protocol == PROTOCOL_VERSION)
             }
-            if (connection.getHeaderField("X-RCS-Protocol") != PROTOCOL_VERSION)
-                throw HttpFailure(426, "PROTOCOL_UNSUPPORTED")
+            if (protocol != PROTOCOL_VERSION) throw MalformedResponse(origin)
             if (status == 204) return null
-            require(connection.contentLength < 0 || connection.contentLength <= limit)
-            return connection.inputStream.use { input ->
-                val output = ByteArrayOutputStream()
-                val chunk = ByteArray(8192)
-                var count = 0
-                while (true) {
-                    val n = input.read(chunk)
-                    if (n < 0) break
-                    count += n
-                    require(count <= limit)
-                    output.write(chunk, 0, n)
-                }
-                output.toByteArray()
-            }
+            if (connection.contentLength > limit) throw MalformedResponse(origin)
+            return connection.inputStream.use { it.readBytesBounded(limit) }
         } finally {
             connection.disconnect()
         }

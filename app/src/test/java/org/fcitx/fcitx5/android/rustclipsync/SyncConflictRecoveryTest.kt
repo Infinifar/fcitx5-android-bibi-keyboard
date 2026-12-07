@@ -40,10 +40,23 @@ class SyncConflictRecoveryTest {
         assertTrue(fixture.engine().recover { true })
         assertEquals(0, fixture.cancellations)
         assertNull(fixture.saved.state.pending)
-        assertEquals(12L, fixture.saved.state.cursor)
+        assertEquals(8L, fixture.saved.state.cursor)
+        assertEquals(12L, fixture.saved.observedRevision)
         assertEquals(Ack("delivery", 8, "skipped"), fixture.saved.state.ack)
         val fresh = LocalCopy("fresh", "synthetic-fresh", 2)
-        assertEquals(Outbox(fresh, 12, false), fixture.saved.state.localCopy(fresh).pending)
+        assertEquals(Outbox(fresh, 12, false), fixture.saved.state.localCopy(fresh, fixture.saved.observedRevision).pending)
+    }
+
+
+    @Test fun recoveringWithoutAuthorizedDeliveryKeepsCursorForLaterBackfill() {
+        val fixture = Fixture(initial, remote.copy(message = null, size = null))
+        assertTrue(fixture.engine().recover { true })
+
+        assertEquals(12L, fixture.saved.observedRevision)
+        assertEquals(4L, fixture.saved.state.cursor)
+        assertNull(fixture.saved.state.ack)
+        val delivery = requireNotNull(remote.message)
+        assertEquals(8L, fixture.saved.state.prepareApply(delivery).finishApply(delivery.id, true).cursor)
     }
 
     @Test fun uncertainUploadAndQueuedCopiesStayDiscardedAcrossFailedCancellationAndRestart() {

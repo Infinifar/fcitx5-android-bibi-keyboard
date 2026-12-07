@@ -23,6 +23,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -54,6 +55,7 @@ class SyncRustServerInteropTest {
         val client = OkHttpClient.Builder().sslSocketFactory(trust.sslSocketFactory(), trust.trustManager).build()
         val wsControls = AtomicInteger()
         val httpControls = AtomicInteger()
+        val heldState = AtomicReference<HeldState?>()
         try {
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)
             while (true) {
@@ -75,6 +77,12 @@ class SyncRustServerInteropTest {
                             return websocketProxy(request, upstream, backend, wsControls)
                         }
                         if (request.path!!.contains("/sync-direction") && request.method in listOf("PUT", "DELETE")) httpControls.incrementAndGet()
+                        heldState.get()?.takeIf {
+                            request.path == "/api/state" && request.getHeader("X-RCS-Sync-Session") == it.sessionId
+                        }?.let {
+                            it.arrived.countDown()
+                            check(it.release.await(5, TimeUnit.SECONDS))
+                        }
                         val connection = URL("http://127.0.0.1:$backend${request.path}").openConnection() as HttpURLConnection
                         try {
                             connection.instanceFollowRedirects = false
@@ -141,6 +149,28 @@ class SyncRustServerInteropTest {
                     }
                     assertEquals(403, forbidden.status)
                     assertEquals("DIRECTION_FORBIDDEN", forbidden.code)
+
+                    val obsolete = receiver
+                    val hold = HeldState(requireNotNull(obsolete.control).sessionId)
+                    heldState.set(hold)
+                    val delayed = CompletableFuture.supplyAsync {
+                        assertThrows(HttpFailure::class.java) { http.state(obsolete) }
+                    }
+                    try {
+                        assertTrue("old request never reached the loopback proxy", hold.arrived.await(5, TimeUnit.SECONDS))
+                        val expired = HttpFailure(409, "SESSION_OFFLINE", obsolete.origin())
+                        assertEquals(SyncFailureAction.Reconnect, receiverControl.handleFailure(expired, { true }))
+                        receiverControl.ensure(SyncDirection.PUSH_ONLY, false) { true }
+                        assertNotEquals(obsolete.control.sessionId, receiver.control?.sessionId)
+                    } finally {
+                        hold.release.countDown()
+                    }
+                    val delayedRevocation = delayed.get(5, TimeUnit.SECONDS)
+                    assertEquals("SESSION_REVOKED", delayedRevocation.code)
+                    assertEquals(SyncFailureAction.Obsolete, receiverControl.handleFailure(delayedRevocation, { true }))
+                    assertEquals(2L, http.state(receiver).revision)
+
+                    val revokedSession = receiver
                     val oldSid = requireNotNull(receiver.control).sessionId
                     receiverControl.revoke()
                     val revoked = assertThrows(HttpFailure::class.java) {
@@ -152,6 +182,13 @@ class SyncRustServerInteropTest {
                         assertTrue("real Rust WSS control was not exercised", wsControls.get() >= 5)
                         assertEquals("WSS mode unexpectedly used HTTP control", 0, httpControls.get())
                     } else assertTrue("real Rust HTTP fallback was not exercised", httpControls.get() >= 5)
+                    var restarted = revokedSession
+                    SyncDirectionController({ restarted }, { f -> f(restarted).also { restarted = it } }, SyncDirectionTransport(http, client)).use { controller ->
+                        val failure = assertThrows(HttpFailure::class.java) { controller.ensure(SyncDirection.RECEIVE_ONLY, false) { true } }
+                        assertEquals("SESSION_REVOKED", failure.code)
+                        assertEquals(oldSid, restarted.control?.sessionId)
+                    }
+
                 } finally { sourceControl.close(); receiverControl.close() }
             }
         } finally {
@@ -163,6 +200,11 @@ class SyncRustServerInteropTest {
         }
     }
 
+    private class HeldState(val sessionId: String) {
+        val arrived = CountDownLatch(1)
+        val release = CountDownLatch(1)
+    }
+
     private fun websocketProxy(request: RecordedRequest, upstream: OkHttpClient, port: Int, count: AtomicInteger): MockResponse {
         val opened = CountDownLatch(1)
         val failure = AtomicReference<Throwable?>(null)
@@ -172,12 +214,12 @@ class SyncRustServerInteropTest {
             .header("Authorization", requireNotNull(request.getHeader("Authorization"))).build(), object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) { opened.countDown() }
             override fun onMessage(webSocket: WebSocket, text: String) { downstream.get()?.send(text) }
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { failure.set(t); opened.countDown(); downstream.get()?.cancel() }
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { failure.set(t); opened.countDown(); downstream.get()?.close(1011, "fixture upstream closed") }
         })
         return MockResponse().setHeader("X-RCS-Protocol", "3").withWebSocketUpgrade(object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) { downstream.set(webSocket) }
             override fun onMessage(webSocket: WebSocket, text: String) {
-                if (!opened.await(5, TimeUnit.SECONDS) || failure.get() != null) { webSocket.cancel(); return }
+                if (!opened.await(5, TimeUnit.SECONDS) || failure.get() != null) { webSocket.close(1011, "fixture upstream closed"); return }
                 count.incrementAndGet()
                 peer.send(text)
             }

@@ -2,7 +2,7 @@
 package org.fcitx.fcitx5.android.rustclipsync
 
 /** An instance reset is never treated as an ordinary upload conflict. */
-internal class RecoveryPairingRequired : Exception("Sync identity requires pairing")
+internal class RecoveryPairingRequired(val origin: RequestOrigin? = null) : Exception("Sync identity requires pairing")
 
 /** Durable safe-skip recovery. This path never downloads or uploads clipboard bodies. */
 internal class SyncConflictRecovery(
@@ -15,7 +15,8 @@ internal class SyncConflictRecovery(
         val original = load() ?: return false
         if (!active() || !original.paired || original.logoutPending) return false
         var current = update {
-            if (active() && same(original, it)) it.copy(state = it.state.beginConflictRecovery()) else it
+            if (active() && same(original, it) && it.state.applying == null)
+                it.copy(state = it.state.beginConflictRecovery()) else it
         }
         if (!active() || !same(original, current) || !current.state.recoveringConflict) return false
 
@@ -26,14 +27,15 @@ internal class SyncConflictRecovery(
         current.state.pending?.let { pending ->
             val committed = try { cancel(current, pending) }
                 catch (failure: HttpFailure) {
-                    if (failure.status == 409) throw RecoveryPairingRequired()
+                    if (failure.status == 409 && failure.fromProtocol) throw RecoveryPairingRequired(current.origin())
                     throw failure
                 }
             if (!active()) return false
             current = update {
                 if (!active() || !same(original, it) || it.state.pending?.copy?.id != pending.copy.id) it
-                else it.copy(state = if (committed == null) it.state.cancelled(pending.copy.id)
-                    else it.state.committed(pending.copy.id, committed))
+                else if (committed == null) it.copy(state = it.state.cancelled(pending.copy.id))
+                else it.copy(state = it.state.committed(pending.copy.id, committed),
+                    observedRevision = maxOf(it.observedRevision, committed))
             }
         }
         if (!active() || !same(original, current) || current.state.pending != null) return false
@@ -49,10 +51,10 @@ internal class SyncConflictRecovery(
     }
 
     private fun same(a: StoredSession, b: StoredSession) =
-        a.state.deviceId == b.state.deviceId && a.state.epoch == b.state.epoch && !b.logoutPending
+        a.sameLease(b)
 
     private fun validate(session: StoredSession, remote: ServerState) {
         if (remote.epoch != session.state.epoch || remote.revision < session.state.cursor)
-            throw RecoveryPairingRequired()
+            throw RecoveryPairingRequired(session.origin())
     }
 }

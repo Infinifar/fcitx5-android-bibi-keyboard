@@ -192,7 +192,7 @@ class ClipboardSettingsFragment : ManagedPreferenceFragment(AppPrefs.getInstance
         val app = context.applicationContext
         Thread({
             val success = try { work(app); true } catch (failure: org.fcitx.fcitx5.android.rustclipsync.HttpFailure) {
-                if (failure.status == 426) preferencesFor(app).edit().putString(RCS_STATUS, "protocol_unsupported").apply()
+                if (failure.isProtocolMismatch) preferencesFor(app).edit().putString(RCS_STATUS, "protocol_unsupported").apply()
                 false
             } catch (_: Exception) { false }
             main.post { if (isAdded) done(success) }
